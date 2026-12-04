@@ -3,9 +3,10 @@ use axum::{
     Json, Router,
 };
 use dataharvest::config::Config;
+use dataharvest::extract::{extract, ExtractSpec};
+use dataharvest::fetch::{FetchOptions, Fetcher};
 use dataharvest::models::{self, Selector};
-use dataharvest::{routes, scraper};
-use reqwest::Client;
+use dataharvest::routes;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -28,17 +29,15 @@ async fn main() -> anyhow::Result<()> {
 
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let http_client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let fetcher = Fetcher::new(FetchOptions::default())?;
 
     let semaphore = Arc::new(Semaphore::new(config.worker_concurrency));
     let pool_clone = pool.clone();
-    let client_clone = http_client.clone();
+    let fetcher_clone = fetcher.clone();
     let sem_clone = semaphore.clone();
 
     tokio::spawn(async move {
-        run_worker(pool_clone, client_clone, sem_clone).await;
+        run_worker(pool_clone, fetcher_clone, sem_clone).await;
     });
 
     let app = Router::new()
@@ -62,9 +61,9 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({"status": "healthy"}))
 }
 
-async fn run_worker(pool: sqlx::PgPool, client: Client, semaphore: Arc<Semaphore>) {
+async fn run_worker(pool: sqlx::PgPool, fetcher: Fetcher, semaphore: Arc<Semaphore>) {
     loop {
-        let result = process_pending_jobs(&pool, &client, &semaphore).await;
+        let result = process_pending_jobs(&pool, &fetcher, &semaphore).await;
         if let Err(e) = result {
             tracing::error!("worker error: {}", e);
         }
@@ -74,7 +73,7 @@ async fn run_worker(pool: sqlx::PgPool, client: Client, semaphore: Arc<Semaphore
 
 async fn process_pending_jobs(
     pool: &sqlx::PgPool,
-    client: &Client,
+    fetcher: &Fetcher,
     semaphore: &Arc<Semaphore>,
 ) -> anyhow::Result<()> {
     let jobs = sqlx::query_as::<_, models::Job>(
@@ -89,7 +88,7 @@ async fn process_pending_jobs(
 
     for job in jobs {
         let pool = pool.clone();
-        let client = client.clone();
+        let fetcher = fetcher.clone();
         let sem = semaphore.clone();
         let job_id: Uuid = job.id;
         let url = job.url.clone();
@@ -98,7 +97,15 @@ async fn process_pending_jobs(
 
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
-            match scraper::fetch_and_extract(&client, &url, &selectors).await {
+            let spec = ExtractSpec {
+                selectors,
+                item: None,
+            };
+            let outcome = match fetcher.get(&url).await {
+                Ok(html) => extract(&html, &spec),
+                Err(e) => Err(e),
+            };
+            match outcome {
                 Ok(data) => {
                     let _ =
                         sqlx::query("INSERT INTO scraped_results (job_id, data) VALUES ($1, $2)")

@@ -24,3 +24,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "1"
+texting_robots = "0.2"
+url = "2"
