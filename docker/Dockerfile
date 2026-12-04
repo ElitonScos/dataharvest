@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && touch src/lib.rs \
     && cargo build --release \
-    && rm -rf src target/release/deps/dataharvest* target/release/deps/libdataharvest*
+    && rm -rf src target/release/.fingerprint/dataharvest-* target/release/deps/dataharvest* target/release/deps/libdataharvest*
 COPY src ./src
 COPY migrations ./migrations
 RUN cargo build --release
