@@ -1,31 +1,36 @@
 use crate::extract::{extract, ExtractSpec};
 use crate::fetch::Fetcher;
 use crate::models::{Job, Selector};
+use crate::watch::diff;
+use serde_json::Value;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{error, info};
+use url::Url;
 
 pub async fn run(pool: PgPool, fetcher: Fetcher, concurrency: usize) {
     let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     loop {
-        if let Err(e) = process_pending(&pool, &fetcher, &semaphore).await {
+        if let Err(e) = process_due(&pool, &fetcher, &semaphore).await {
             error!("worker error: {}", e);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-async fn process_pending(
+async fn process_due(
     pool: &PgPool,
     fetcher: &Fetcher,
     semaphore: &Arc<Semaphore>,
 ) -> anyhow::Result<()> {
     let jobs = sqlx::query_as::<_, Job>(
         "UPDATE jobs SET status = 'running' WHERE id IN (
-            SELECT id FROM jobs WHERE status = 'pending'
-            ORDER BY created_at
+            SELECT id FROM jobs
+            WHERE status = 'pending'
+               OR (status = 'scheduled' AND next_run_at <= now())
+            ORDER BY COALESCE(next_run_at, created_at)
             LIMIT 10
             FOR UPDATE SKIP LOCKED
         ) RETURNING *",
@@ -49,49 +54,84 @@ async fn process_pending(
     Ok(())
 }
 
-async fn run_job(pool: &PgPool, fetcher: &Fetcher, job: Job) {
-    let selectors: Vec<Selector> =
-        serde_json::from_value(job.selectors.clone()).unwrap_or_default();
+async fn scrape(fetcher: &Fetcher, job: &Job) -> anyhow::Result<Value> {
+    let selectors: Vec<Selector> = serde_json::from_value(job.selectors.clone())?;
     let spec = ExtractSpec {
         selectors,
-        item: None,
+        item: job.item.clone(),
     };
+    let base = Url::parse(&job.url)?;
+    let html = fetcher.get(&job.url).await?;
+    extract(&html, &spec, Some(&base))
+}
 
-    let outcome = match fetcher.get(&job.url).await {
-        Ok(html) => extract(&html, &spec, url::Url::parse(&job.url).ok().as_ref()),
-        Err(e) => Err(e),
+async fn store_result(pool: &PgPool, job: &Job, data: &Value) -> anyhow::Result<bool> {
+    let previous: Option<(Value,)> = sqlx::query_as(
+        "SELECT data FROM scraped_results WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(job.id)
+    .fetch_optional(pool)
+    .await?;
+
+    let changes = previous
+        .as_ref()
+        .map(|(before,)| diff(before, data))
+        .unwrap_or_default();
+    let changed = previous.is_none() || !changes.is_empty();
+
+    sqlx::query(
+        "INSERT INTO scraped_results (job_id, data, changed, changes) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(job.id)
+    .bind(data)
+    .bind(changed)
+    .bind(serde_json::to_value(&changes)?)
+    .execute(pool)
+    .await?;
+    Ok(changed)
+}
+
+async fn finish(pool: &PgPool, job: &Job, error_msg: Option<&str>) {
+    let status = match (job.interval_seconds, error_msg) {
+        (Some(_), _) => "scheduled",
+        (None, None) => "completed",
+        (None, Some(_)) => "failed",
     };
-
-    match outcome {
-        Ok(data) => {
-            let stored = sqlx::query("INSERT INTO scraped_results (job_id, data) VALUES ($1, $2)")
-                .bind(job.id)
-                .bind(&data)
-                .execute(pool)
-                .await;
-            if let Err(e) = stored {
-                mark_failed(pool, &job, &e.to_string()).await;
-                return;
-            }
-            let _ = sqlx::query(
-                "UPDATE jobs SET status = 'completed', finished_at = now() WHERE id = $1",
-            )
-            .bind(job.id)
-            .execute(pool)
-            .await;
-            info!("job {} completed", job.id);
-        }
-        Err(e) => mark_failed(pool, &job, &e.to_string()).await,
+    let updated = sqlx::query(
+        "UPDATE jobs SET
+            status = $2,
+            error_msg = $3,
+            finished_at = now(),
+            run_count = run_count + 1,
+            next_run_at = CASE WHEN $4::int IS NULL THEN NULL
+                               ELSE now() + make_interval(secs => $4::int) END
+         WHERE id = $1",
+    )
+    .bind(job.id)
+    .bind(status)
+    .bind(error_msg)
+    .bind(job.interval_seconds)
+    .execute(pool)
+    .await;
+    if let Err(e) = updated {
+        error!("could not update job {}: {}", job.id, e);
     }
 }
 
-async fn mark_failed(pool: &PgPool, job: &Job, message: &str) {
-    let _ = sqlx::query(
-        "UPDATE jobs SET status = 'failed', error_msg = $1, finished_at = now() WHERE id = $2",
-    )
-    .bind(message)
-    .bind(job.id)
-    .execute(pool)
-    .await;
-    error!("job {} failed: {}", job.id, message);
+async fn run_job(pool: &PgPool, fetcher: &Fetcher, job: Job) {
+    let outcome = match scrape(fetcher, &job).await {
+        Ok(data) => store_result(pool, &job, &data).await,
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(changed) => {
+            finish(pool, &job, None).await;
+            info!("job {} done (changed: {})", job.id, changed);
+        }
+        Err(e) => {
+            let message = e.to_string();
+            finish(pool, &job, Some(&message)).await;
+            error!("job {} failed: {}", job.id, message);
+        }
+    }
 }

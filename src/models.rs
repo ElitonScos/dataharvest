@@ -16,8 +16,12 @@ pub struct Job {
     pub id: Uuid,
     pub url: String,
     pub selectors: serde_json::Value,
+    pub item: Option<String>,
     pub status: String,
     pub error_msg: Option<String>,
+    pub interval_seconds: Option<i32>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub run_count: i32,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -27,6 +31,8 @@ pub struct ScrapedResult {
     pub id: Uuid,
     pub job_id: Uuid,
     pub data: serde_json::Value,
+    pub changed: bool,
+    pub changes: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
 
@@ -34,6 +40,10 @@ pub struct ScrapedResult {
 pub struct CreateJobRequest {
     pub url: String,
     pub selectors: Vec<Selector>,
+    #[serde(default)]
+    pub item: Option<String>,
+    #[serde(default)]
+    pub interval_seconds: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +51,13 @@ pub struct JobResponse {
     pub id: Uuid,
     pub url: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub run_count: i32,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub error_msg: Option<String>,
@@ -52,6 +69,10 @@ impl From<Job> for JobResponse {
             id: j.id,
             url: j.url,
             status: j.status,
+            item: j.item,
+            interval_seconds: j.interval_seconds,
+            next_run_at: j.next_run_at,
+            run_count: j.run_count,
             created_at: j.created_at,
             finished_at: j.finished_at,
             error_msg: j.error_msg,

@@ -33,7 +33,11 @@ pub async fn run(config: Config, fetch_options: FetchOptions) -> anyhow::Result<
             "/api/v1/jobs",
             post(routes::create_job).get(routes::list_jobs),
         )
-        .route("/api/v1/jobs/:id", get(routes::get_job))
+        .route(
+            "/api/v1/jobs/:id",
+            get(routes::get_job).delete(routes::delete_job),
+        )
+        .route("/api/v1/jobs/:id/changes", get(routes::get_changes))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(pool);
