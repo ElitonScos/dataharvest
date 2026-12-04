@@ -1,148 +1,176 @@
-use axum::{
-    routing::{get, post},
-    Json, Router,
-};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use dataharvest::clean::clean_html;
 use dataharvest::config::Config;
 use dataharvest::extract::{extract, ExtractSpec};
-use dataharvest::fetch::{FetchOptions, Fetcher};
-use dataharvest::models::{self, Selector};
-use dataharvest::routes;
+use dataharvest::fetch::{FetchOptions, Fetcher, DEFAULT_USER_AGENT};
+use dataharvest::models::Selector;
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tracing::info;
-use uuid::Uuid;
+use std::path::PathBuf;
+use std::time::Duration;
+use url::Url;
+
+#[derive(Parser)]
+#[command(
+    name = "dataharvest",
+    version,
+    about = "Extract structured data from web pages with CSS selectors"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = "Run the REST API with the Postgres backed job queue")]
+    Serve(ServeArgs),
+    #[command(about = "Extract fields from a single page")]
+    Scrape(ScrapeArgs),
+    #[command(about = "Print a cleaned version of the page HTML, useful to pick selectors")]
+    Html(HtmlArgs),
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: String,
+    #[arg(long, env = "PORT", default_value_t = 4000)]
+    port: u16,
+    #[arg(long, env = "WORKER_CONCURRENCY", default_value_t = 4)]
+    worker_concurrency: usize,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+#[derive(Args)]
+struct SpecArgs {
+    #[arg(short = 's', long = "sel", value_name = "FIELD=CSS[@ATTR]")]
+    selectors: Vec<Selector>,
+    #[arg(
+        long,
+        value_name = "CSS",
+        help = "Container selector, produces one record per match"
+    )]
+    item: Option<String>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "JSON file with {\"selectors\": [...], \"item\": \"...\"}"
+    )]
+    spec: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct FetchArgs {
+    #[arg(long, env = "DATAHARVEST_USER_AGENT", default_value = DEFAULT_USER_AGENT)]
+    user_agent: String,
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    timeout: u64,
+    #[arg(long, default_value_t = 2)]
+    retries: u32,
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 500,
+        help = "Minimum delay between requests to the same site"
+    )]
+    delay: u64,
+    #[arg(long, help = "Do not check robots.txt")]
+    ignore_robots: bool,
+}
+
+#[derive(Args)]
+struct ScrapeArgs {
+    url: String,
+    #[command(flatten)]
+    spec: SpecArgs,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+#[derive(Args)]
+struct HtmlArgs {
+    url: String,
+    #[arg(long, default_value_t = 50_000)]
+    max_chars: usize,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+impl FetchArgs {
+    fn options(&self) -> FetchOptions {
+        FetchOptions {
+            user_agent: self.user_agent.clone(),
+            timeout: Duration::from_secs(self.timeout),
+            retries: self.retries,
+            delay: Duration::from_millis(self.delay),
+            respect_robots: !self.ignore_robots,
+        }
+    }
+}
+
+impl SpecArgs {
+    fn resolve(&self) -> Result<ExtractSpec> {
+        let mut spec = match &self.spec {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                serde_json::from_str::<ExtractSpec>(&raw)
+                    .with_context(|| format!("parsing {}", path.display()))?
+            }
+            None => ExtractSpec::default(),
+        };
+        spec.selectors.extend(self.selectors.iter().cloned());
+        if self.item.is_some() {
+            spec.item = self.item.clone();
+        }
+        if spec.selectors.is_empty() {
+            bail!("no selectors given, use --sel FIELD=CSS or --spec FILE");
+        }
+        Ok(spec)
+    }
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
 
-    let config = Config::from_env()?;
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(&config.database_url)
-        .await?;
-
-    sqlx::migrate!("./migrations").run(&pool).await?;
-
-    let fetcher = Fetcher::new(FetchOptions::default())?;
-
-    let semaphore = Arc::new(Semaphore::new(config.worker_concurrency));
-    let pool_clone = pool.clone();
-    let fetcher_clone = fetcher.clone();
-    let sem_clone = semaphore.clone();
-
-    tokio::spawn(async move {
-        run_worker(pool_clone, fetcher_clone, sem_clone).await;
-    });
-
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/api/v1/jobs", post(routes::jobs::create_job))
-        .route("/api/v1/jobs", get(routes::jobs::list_jobs))
-        .route("/api/v1/jobs/:id", get(routes::jobs::get_job))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(pool);
-
-    let addr = format!("0.0.0.0:{}", config.port);
-    info!("DataHarvest listening on {}", addr);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
-
-    Ok(())
-}
-
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({"status": "healthy"}))
-}
-
-async fn run_worker(pool: sqlx::PgPool, fetcher: Fetcher, semaphore: Arc<Semaphore>) {
-    loop {
-        let result = process_pending_jobs(&pool, &fetcher, &semaphore).await;
-        if let Err(e) = result {
-            tracing::error!("worker error: {}", e);
+    match Cli::parse().command {
+        Command::Serve(args) => {
+            let config = Config {
+                database_url: args.database_url,
+                port: args.port,
+                worker_concurrency: args.worker_concurrency,
+            };
+            dataharvest::server::run(config, args.fetch.options()).await
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        Command::Scrape(args) => {
+            let spec = args.spec.resolve()?;
+            let fetcher = Fetcher::new(args.fetch.options())?;
+            let html = fetcher.get(&args.url).await?;
+            let base = Url::parse(&args.url)?;
+            print_json(&extract(&html, &spec, Some(&base))?)
+        }
+        Command::Html(args) => {
+            let fetcher = Fetcher::new(args.fetch.options())?;
+            let html = fetcher.get(&args.url).await?;
+            let cleaned = clean_html(&html, args.max_chars);
+            print_json(&json!({
+                "url": args.url,
+                "title": cleaned.title,
+                "truncated": cleaned.truncated,
+                "html": cleaned.html,
+            }))
+        }
     }
-}
-
-async fn process_pending_jobs(
-    pool: &sqlx::PgPool,
-    fetcher: &Fetcher,
-    semaphore: &Arc<Semaphore>,
-) -> anyhow::Result<()> {
-    let jobs = sqlx::query_as::<_, models::Job>(
-        "UPDATE jobs SET status='running' WHERE id IN (
-            SELECT id FROM jobs WHERE status='pending' LIMIT 10
-        ) RETURNING *",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut handles = vec![];
-
-    for job in jobs {
-        let pool = pool.clone();
-        let fetcher = fetcher.clone();
-        let sem = semaphore.clone();
-        let job_id: Uuid = job.id;
-        let url = job.url.clone();
-        let selectors: Vec<Selector> =
-            serde_json::from_value(job.selectors.clone()).unwrap_or_default();
-
-        let handle = tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
-            let spec = ExtractSpec {
-                selectors,
-                item: None,
-            };
-            let outcome = match fetcher.get(&url).await {
-                Ok(html) => extract(&html, &spec),
-                Err(e) => Err(e),
-            };
-            match outcome {
-                Ok(data) => {
-                    let _ =
-                        sqlx::query("INSERT INTO scraped_results (job_id, data) VALUES ($1, $2)")
-                            .bind(job_id)
-                            .bind(&data)
-                            .execute(&pool)
-                            .await;
-
-                    let _ = sqlx::query(
-                        "UPDATE jobs SET status='completed', finished_at=now() WHERE id=$1",
-                    )
-                    .bind(job_id)
-                    .execute(&pool)
-                    .await;
-
-                    info!("job {} completed", job_id);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = sqlx::query(
-                        "UPDATE jobs SET status='failed', error_msg=$1, finished_at=now() WHERE id=$2",
-                    )
-                    .bind(&msg)
-                    .bind(job_id)
-                    .execute(&pool)
-                    .await;
-
-                    tracing::error!("job {} failed: {}", job_id, msg);
-                }
-            }
-        });
-        handles.push(handle);
-    }
-
-    for h in handles {
-        let _ = h.await;
-    }
-
-    Ok(())
 }

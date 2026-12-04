@@ -58,3 +58,56 @@ impl From<Job> for JobResponse {
         }
     }
 }
+
+impl std::str::FromStr for Selector {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (field, rest) = raw
+            .split_once('=')
+            .ok_or_else(|| format!("expected FIELD=CSS or FIELD=CSS@ATTR, got '{}'", raw))?;
+        let field = field.trim();
+        if field.is_empty() {
+            return Err(format!("missing field name in '{}'", raw));
+        }
+        let (css, attribute) = match rest.rsplit_once('@') {
+            Some((css, attr)) if !attr.is_empty() && !attr.contains(char::is_whitespace) => {
+                (css, Some(attr.trim().to_string()))
+            }
+            _ => (rest, None),
+        };
+        let css = css.trim();
+        if css.is_empty() {
+            return Err(format!("missing css selector in '{}'", raw));
+        }
+        Ok(Selector {
+            field: field.to_string(),
+            css: css.to_string(),
+            attribute,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Selector;
+
+    #[test]
+    fn parses_selector_arguments() {
+        let s: Selector = "title=h1.name".parse().unwrap();
+        assert_eq!(
+            (s.field.as_str(), s.css.as_str(), s.attribute),
+            ("title", "h1.name", None)
+        );
+
+        let s: Selector = "link=a.next@href".parse().unwrap();
+        assert_eq!(s.css, "a.next");
+        assert_eq!(s.attribute.as_deref(), Some("href"));
+
+        let s: Selector = "price=div[data-x='a b'] span".parse().unwrap();
+        assert_eq!(s.css, "div[data-x='a b'] span");
+
+        assert!("nofield".parse::<Selector>().is_err());
+        assert!("=h1".parse::<Selector>().is_err());
+    }
+}
