@@ -2,9 +2,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dataharvest::clean::clean_html;
 use dataharvest::config::Config;
+use dataharvest::crawl::{crawl, CrawlOptions};
 use dataharvest::extract::{extract, ExtractSpec};
 use dataharvest::fetch::{FetchOptions, Fetcher, DEFAULT_USER_AGENT};
 use dataharvest::models::Selector;
+use dataharvest::output::{is_empty, rows, write_csv, write_ndjson, Format};
+use regex::Regex;
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,6 +30,8 @@ enum Command {
     Serve(ServeArgs),
     #[command(about = "Extract fields from a single page")]
     Scrape(ScrapeArgs),
+    #[command(about = "Follow links from a start page and extract fields on every page")]
+    Crawl(CrawlArgs),
     #[command(about = "Print a cleaned version of the page HTML, useful to pick selectors")]
     Html(HtmlArgs),
 }
@@ -85,6 +90,42 @@ struct ScrapeArgs {
     url: String,
     #[command(flatten)]
     spec: SpecArgs,
+    #[arg(short, long, value_enum, default_value_t = Format::Json)]
+    format: Format,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+#[derive(Args)]
+struct CrawlArgs {
+    url: String,
+    #[command(flatten)]
+    spec: SpecArgs,
+    #[arg(
+        long,
+        value_name = "CSS",
+        default_value = "a[href]",
+        help = "Links to follow"
+    )]
+    follow: String,
+    #[arg(
+        long,
+        value_name = "REGEX",
+        help = "Only follow URLs matching this pattern"
+    )]
+    include: Option<Regex>,
+    #[arg(long, default_value_t = 50)]
+    max_pages: usize,
+    #[arg(long, default_value_t = 3)]
+    max_depth: usize,
+    #[arg(long, help = "Allow following links to other hosts")]
+    any_host: bool,
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    #[arg(long, help = "Leave out pages where nothing was extracted")]
+    skip_empty: bool,
+    #[arg(short, long, value_enum, default_value_t = Format::Json)]
+    format: Format,
     #[command(flatten)]
     fetch: FetchArgs,
 }
@@ -132,6 +173,54 @@ impl SpecArgs {
     }
 }
 
+async fn run_crawl(args: CrawlArgs) -> Result<()> {
+    let spec = args.spec.resolve()?;
+    let fetcher = Fetcher::new(args.fetch.options())?;
+    let options = CrawlOptions {
+        follow: args.follow,
+        include: args.include,
+        max_pages: args.max_pages,
+        max_depth: args.max_depth,
+        same_host: !args.any_host,
+        concurrency: args.concurrency,
+    };
+    let skip_empty = args.skip_empty;
+    let format = args.format;
+    let mut pages = Vec::new();
+    let mut table = Vec::new();
+
+    let visited = crawl(&fetcher, &args.url, &spec, &options, |page| {
+        if let Some(error) = &page.error {
+            tracing::warn!("{}: {}", page.url, error);
+        }
+        let empty = page.data.as_ref().map(is_empty).unwrap_or(true);
+        if skip_empty && empty && page.error.is_none() {
+            return;
+        }
+        match format {
+            Format::Json => pages.push(page),
+            Format::Ndjson => {
+                if let Ok(line) = serde_json::to_string(&page) {
+                    println!("{}", line);
+                }
+            }
+            Format::Csv => {
+                if let Some(data) = &page.data {
+                    table.extend(rows(&page.url, data));
+                }
+            }
+        }
+    })
+    .await?;
+
+    tracing::info!("visited {} pages", visited);
+    match format {
+        Format::Json => print_json(&serde_json::to_value(&pages)?),
+        Format::Ndjson => Ok(()),
+        Format::Csv => write_csv(&table, std::io::stdout().lock()),
+    }
+}
+
 fn print_json(value: &serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -159,8 +248,14 @@ async fn main() -> Result<()> {
             let fetcher = Fetcher::new(args.fetch.options())?;
             let html = fetcher.get(&args.url).await?;
             let base = Url::parse(&args.url)?;
-            print_json(&extract(&html, &spec, Some(&base))?)
+            let data = extract(&html, &spec, Some(&base))?;
+            match args.format {
+                Format::Json => print_json(&data),
+                Format::Ndjson => write_ndjson(&rows(&args.url, &data), std::io::stdout().lock()),
+                Format::Csv => write_csv(&rows(&args.url, &data), std::io::stdout().lock()),
+            }
         }
+        Command::Crawl(args) => run_crawl(args).await,
         Command::Html(args) => {
             let fetcher = Fetcher::new(args.fetch.options())?;
             let html = fetcher.get(&args.url).await?;
