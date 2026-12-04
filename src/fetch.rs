@@ -1,3 +1,4 @@
+use crate::render::Renderer;
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
@@ -18,6 +19,8 @@ pub struct FetchOptions {
     pub retries: u32,
     pub delay: Duration,
     pub respect_robots: bool,
+    pub render: bool,
+    pub render_wait: Duration,
 }
 
 impl Default for FetchOptions {
@@ -28,6 +31,8 @@ impl Default for FetchOptions {
             retries: 2,
             delay: Duration::from_millis(500),
             respect_robots: true,
+            render: false,
+            render_wait: Duration::from_millis(1000),
         }
     }
 }
@@ -42,6 +47,7 @@ struct Inner {
     options: FetchOptions,
     robots: Mutex<HashMap<String, Option<Arc<Robot>>>>,
     next_slot: Mutex<HashMap<String, Instant>>,
+    renderer: Renderer,
 }
 
 fn origin(url: &Url) -> String {
@@ -75,8 +81,14 @@ impl Fetcher {
             .timeout(options.timeout)
             .gzip(true)
             .build()?;
+        let renderer = Renderer::new(
+            options.user_agent.clone(),
+            options.timeout,
+            options.render_wait,
+        );
         Ok(Self {
             inner: Arc::new(Inner {
+                renderer,
                 client,
                 options,
                 robots: Mutex::new(HashMap::new()),
@@ -90,12 +102,20 @@ impl Fetcher {
     }
 
     pub async fn get(&self, url: &str) -> Result<String> {
+        self.get_with(url, self.inner.options.render).await
+    }
+
+    pub async fn get_with(&self, url: &str, render: bool) -> Result<String> {
         let url = Url::parse(url).with_context(|| format!("invalid url '{}'", url))?;
         if !matches!(url.scheme(), "http" | "https") {
             bail!("unsupported scheme '{}'", url.scheme());
         }
         if self.inner.options.respect_robots && !self.allowed(&url).await {
             bail!("blocked by robots.txt: {}", url);
+        }
+        if render {
+            self.wait_turn(&url).await;
+            return self.inner.renderer.render(url.as_str()).await;
         }
         self.fetch_with_retries(&url).await
     }

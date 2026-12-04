@@ -7,6 +7,10 @@ edition = "2021"
 name = "dataharvest"
 path = "src/main.rs"
 
+[features]
+default = ["render"]
+render = ["dep:chromiumoxide", "dep:futures"]
+
 [dependencies]
 axum = { version = "0.7", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
@@ -23,7 +27,9 @@ dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
+chromiumoxide = { version = "0.9", optional = true }
 csv = "1"
+futures = { version = "0.3", optional = true }
 dirs = "5"
 hex = "0.4"
 sha2 = "0.10"

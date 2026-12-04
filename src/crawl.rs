@@ -18,6 +18,7 @@ pub struct CrawlOptions {
     pub max_depth: usize,
     pub same_host: bool,
     pub concurrency: usize,
+    pub render: bool,
 }
 
 impl Default for CrawlOptions {
@@ -29,6 +30,7 @@ impl Default for CrawlOptions {
             max_depth: 3,
             same_host: true,
             concurrency: 4,
+            render: false,
         }
     }
 }
@@ -68,8 +70,9 @@ async fn visit(
     spec: Arc<ExtractSpec>,
     follow: Arc<String>,
     url: Url,
+    render: bool,
 ) -> Result<(Value, Vec<Url>)> {
-    let html = fetcher.get(url.as_str()).await?;
+    let html = fetcher.get_with(url.as_str(), render).await?;
     let data = extract(&html, &spec, Some(&url))?;
     let links = page_links(&html, &parse_css(&follow)?, &url);
     Ok((data, links))
@@ -102,7 +105,13 @@ where
                 break;
             };
             started += 1;
-            let task = visit(fetcher.clone(), spec.clone(), follow.clone(), url.clone());
+            let task = visit(
+                fetcher.clone(),
+                spec.clone(),
+                follow.clone(),
+                url.clone(),
+                options.render,
+            );
             tasks.spawn(async move { (url, depth, task.await) });
         }
 

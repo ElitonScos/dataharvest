@@ -17,6 +17,7 @@ pub struct Job {
     pub url: String,
     pub selectors: serde_json::Value,
     pub item: Option<String>,
+    pub render: bool,
     pub status: String,
     pub error_msg: Option<String>,
     pub interval_seconds: Option<i32>,
@@ -44,6 +45,8 @@ pub struct CreateJobRequest {
     pub item: Option<String>,
     #[serde(default)]
     pub interval_seconds: Option<i32>,
+    #[serde(default)]
+    pub render: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +58,7 @@ pub struct JobResponse {
     pub item: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<i32>,
+    pub render: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<DateTime<Utc>>,
     pub run_count: i32,
@@ -71,6 +75,7 @@ impl From<Job> for JobResponse {
             status: j.status,
             item: j.item,
             interval_seconds: j.interval_seconds,
+            render: j.render,
             next_run_at: j.next_run_at,
             run_count: j.run_count,
             created_at: j.created_at,

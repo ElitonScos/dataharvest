@@ -61,7 +61,7 @@ async fn scrape(fetcher: &Fetcher, job: &Job) -> anyhow::Result<Value> {
         item: job.item.clone(),
     };
     let base = Url::parse(&job.url)?;
-    let html = fetcher.get(&job.url).await?;
+    let html = fetcher.get_with(&job.url, job.render).await?;
     extract(&html, &spec, Some(&base))
 }
 

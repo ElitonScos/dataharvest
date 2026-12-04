@@ -74,13 +74,14 @@ pub async fn create_job(
         serde_json::to_value(&body.selectors).map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let job = sqlx::query_as::<_, Job>(
-        "INSERT INTO jobs (url, selectors, item, interval_seconds)
-         VALUES ($1, $2, $3, $4) RETURNING *",
+        "INSERT INTO jobs (url, selectors, item, interval_seconds, render)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *",
     )
     .bind(&body.url)
     .bind(&selectors)
     .bind(&body.item)
     .bind(body.interval_seconds)
+    .bind(body.render)
     .fetch_one(&pool)
     .await?;
 

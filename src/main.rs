@@ -89,6 +89,18 @@ struct FetchArgs {
     delay: u64,
     #[arg(long, help = "Do not check robots.txt")]
     ignore_robots: bool,
+    #[arg(
+        long,
+        help = "Render the page in headless Chrome before extracting (for JavaScript sites)"
+    )]
+    render: bool,
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 1000,
+        help = "Extra wait after load when rendering"
+    )]
+    render_wait: u64,
 }
 
 #[derive(Args)]
@@ -184,6 +196,8 @@ impl FetchArgs {
             retries: self.retries,
             delay: Duration::from_millis(self.delay),
             respect_robots: !self.ignore_robots,
+            render: self.render,
+            render_wait: Duration::from_millis(self.render_wait),
         }
     }
 }
@@ -220,6 +234,7 @@ async fn run_crawl(args: CrawlArgs) -> Result<()> {
         max_depth: args.max_depth,
         same_host: !args.any_host,
         concurrency: args.concurrency,
+        render: args.fetch.render,
     };
     let skip_empty = args.skip_empty;
     let format = args.format;
@@ -273,7 +288,7 @@ async fn run_watch(args: WatchArgs) -> Result<()> {
     let client = reqwest::Client::new();
 
     let Some(every) = args.every.as_deref().map(parse_interval).transpose()? else {
-        let report = check(&fetcher, &store, &args.url, &spec).await?;
+        let report = check(&fetcher, &store, &args.url, &spec, args.fetch.render).await?;
         if report.changed {
             if let Some(webhook) = &args.webhook {
                 notify(&client, webhook, &report).await;
@@ -287,7 +302,7 @@ async fn run_watch(args: WatchArgs) -> Result<()> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        match check(&fetcher, &store, &args.url, &spec).await {
+        match check(&fetcher, &store, &args.url, &spec, args.fetch.render).await {
             Ok(report) if report.changed || report.first_run => {
                 println!("{}", serde_json::to_string(&report)?);
                 if report.changed {
@@ -312,7 +327,9 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "info,chromiumoxide=off".into()),
+        )
         .init();
 
     match Cli::parse().command {

@@ -191,9 +191,10 @@ pub async fn check(
     store: &Store,
     url: &str,
     spec: &ExtractSpec,
+    render: bool,
 ) -> Result<WatchReport> {
     let base = Url::parse(url).with_context(|| format!("invalid url '{}'", url))?;
-    let html = fetcher.get(url).await?;
+    let html = fetcher.get_with(url, render).await?;
     let data = extract(&html, spec, Some(&base))?;
     store.record(url, spec, data)
 }

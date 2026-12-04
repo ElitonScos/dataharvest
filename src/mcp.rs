@@ -36,6 +36,8 @@ struct SpecInput {
     selectors: Vec<SelectorInput>,
     #[serde(default)]
     item: Option<String>,
+    #[serde(default)]
+    render: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +61,8 @@ struct HtmlInput {
     url: String,
     #[serde(default)]
     max_chars: Option<usize>,
+    #[serde(default)]
+    render: bool,
 }
 
 impl SpecInput {
@@ -103,6 +107,10 @@ fn selectors_schema() -> Value {
     })
 }
 
+fn render_schema() -> Value {
+    json!({"type": "boolean", "default": false, "description": "Load the page in headless Chrome first. Use when content is built by JavaScript and plain fetch returns empty results."})
+}
+
 fn spec_properties() -> serde_json::Map<String, Value> {
     let mut properties = serde_json::Map::new();
     properties.insert(
@@ -114,6 +122,7 @@ fn spec_properties() -> serde_json::Map<String, Value> {
         "item".into(),
         json!({"type": "string", "description": "Optional container selector. When set, selectors run inside each match and the result is one record per container (product cards, table rows, list items)."}),
     );
+    properties.insert("render".into(), render_schema());
     properties
 }
 
@@ -143,7 +152,8 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "max_chars": {"type": "integer", "default": 40000}
+                    "max_chars": {"type": "integer", "default": 40000},
+                    "render": render_schema()
                 },
                 "required": ["url"]
             }
@@ -175,7 +185,7 @@ impl McpServer {
         match name {
             "html" => {
                 let input: HtmlInput = serde_json::from_value(arguments)?;
-                let html = self.fetcher.get(&input.url).await?;
+                let html = self.fetcher.get_with(&input.url, input.render).await?;
                 let cleaned = clean_html(&html, input.max_chars.unwrap_or(40_000));
                 Ok(json!({
                     "url": input.url,
@@ -188,7 +198,7 @@ impl McpServer {
                 let input: SpecInput = serde_json::from_value(arguments)?;
                 let spec = input.spec()?;
                 let base = Url::parse(&input.url).context("invalid url")?;
-                let html = self.fetcher.get(&input.url).await?;
+                let html = self.fetcher.get_with(&input.url, input.render).await?;
                 extract(&html, &spec, Some(&base))
             }
             "crawl" => {
@@ -199,6 +209,7 @@ impl McpServer {
                     include: input.include.as_deref().map(Regex::new).transpose()?,
                     max_pages: input.max_pages.unwrap_or(20).clamp(1, MAX_CRAWL_PAGES),
                     max_depth: input.max_depth.unwrap_or(2),
+                    render: input.spec.render,
                     ..CrawlOptions::default()
                 };
                 let mut pages = Vec::new();
@@ -215,7 +226,8 @@ impl McpServer {
             "watch" => {
                 let input: SpecInput = serde_json::from_value(arguments)?;
                 let spec = input.spec()?;
-                let report = check(&self.fetcher, &self.store, &input.url, &spec).await?;
+                let report =
+                    check(&self.fetcher, &self.store, &input.url, &spec, input.render).await?;
                 Ok(serde_json::to_value(report)?)
             }
             other => bail!("unknown tool '{}'", other),
