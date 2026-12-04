@@ -19,19 +19,18 @@ pub async fn create_job(
         )
     })?;
 
-    let job = sqlx::query_as::<_, Job>(
-        "INSERT INTO jobs (url, selectors) VALUES ($1, $2) RETURNING *",
-    )
-    .bind(&body.url)
-    .bind(&selectors)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-    })?;
+    let job =
+        sqlx::query_as::<_, Job>("INSERT INTO jobs (url, selectors) VALUES ($1, $2) RETURNING *")
+            .bind(&body.url)
+            .bind(&selectors)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+            })?;
 
     Ok((StatusCode::CREATED, Json(json!(JobResponse::from(job)))))
 }

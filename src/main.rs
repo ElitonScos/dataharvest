@@ -1,14 +1,10 @@
-mod config;
-mod models;
-mod routes;
-mod scraper;
-
 use axum::{
     routing::{get, post},
     Json, Router,
 };
-use config::Config;
-use models::Selector;
+use dataharvest::config::Config;
+use dataharvest::models::{self, Selector};
+use dataharvest::{routes, scraper};
 use reqwest::Client;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -104,13 +100,12 @@ async fn process_pending_jobs(
             let _permit = sem.acquire().await.unwrap();
             match scraper::fetch_and_extract(&client, &url, &selectors).await {
                 Ok(data) => {
-                    let _ = sqlx::query(
-                        "INSERT INTO scraped_results (job_id, data) VALUES ($1, $2)",
-                    )
-                    .bind(job_id)
-                    .bind(&data)
-                    .execute(&pool)
-                    .await;
+                    let _ =
+                        sqlx::query("INSERT INTO scraped_results (job_id, data) VALUES ($1, $2)")
+                            .bind(job_id)
+                            .bind(&data)
+                            .execute(&pool)
+                            .await;
 
                     let _ = sqlx::query(
                         "UPDATE jobs SET status='completed', finished_at=now() WHERE id=$1",

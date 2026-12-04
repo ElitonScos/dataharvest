@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub struct Selector {
     pub field: String,
     pub css: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribute: Option<String>,
 }
 
