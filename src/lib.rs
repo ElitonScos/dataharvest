@@ -6,3 +6,4 @@ pub mod fetch;
 pub mod models;
 pub mod output;
 pub mod server;
+pub mod watch;

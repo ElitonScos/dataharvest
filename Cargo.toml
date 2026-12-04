@@ -24,6 +24,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 csv = "1"
+dirs = "5"
+hex = "0.4"
+sha2 = "0.10"
 regex = "1"
 clap = { version = "4", features = ["derive", "env"] }
 ego-tree = "0.6"

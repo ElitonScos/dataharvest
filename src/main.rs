@@ -7,6 +7,7 @@ use dataharvest::extract::{extract, ExtractSpec};
 use dataharvest::fetch::{FetchOptions, Fetcher, DEFAULT_USER_AGENT};
 use dataharvest::models::Selector;
 use dataharvest::output::{is_empty, rows, write_csv, write_ndjson, Format};
+use dataharvest::watch::{check, default_state_dir, parse_interval, Store, WatchReport};
 use regex::Regex;
 use serde_json::json;
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ enum Command {
     Scrape(ScrapeArgs),
     #[command(about = "Follow links from a start page and extract fields on every page")]
     Crawl(CrawlArgs),
+    #[command(about = "Check a page for changes since the last run, once or on an interval")]
+    Watch(WatchArgs),
     #[command(about = "Print a cleaned version of the page HTML, useful to pick selectors")]
     Html(HtmlArgs),
 }
@@ -131,6 +134,29 @@ struct CrawlArgs {
 }
 
 #[derive(Args)]
+struct WatchArgs {
+    url: String,
+    #[command(flatten)]
+    spec: SpecArgs,
+    #[arg(
+        long,
+        value_name = "INTERVAL",
+        help = "Keep running and check every interval, e.g. 30s, 10m, 1h"
+    )]
+    every: Option<String>,
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "POST the report as JSON to this URL when something changes"
+    )]
+    webhook: Option<String>,
+    #[arg(long, value_name = "DIR", env = "DATAHARVEST_WATCH_DIR")]
+    state_dir: Option<PathBuf>,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+#[derive(Args)]
 struct HtmlArgs {
     url: String,
     #[arg(long, default_value_t = 50_000)]
@@ -221,6 +247,50 @@ async fn run_crawl(args: CrawlArgs) -> Result<()> {
     }
 }
 
+async fn notify(client: &reqwest::Client, webhook: &str, report: &WatchReport) {
+    let sent = client.post(webhook).json(report).send().await;
+    match sent.and_then(|r| r.error_for_status()) {
+        Ok(_) => tracing::info!("webhook notified"),
+        Err(e) => tracing::warn!("webhook failed: {}", e),
+    }
+}
+
+async fn run_watch(args: WatchArgs) -> Result<()> {
+    let spec = args.spec.resolve()?;
+    let fetcher = Fetcher::new(args.fetch.options())?;
+    let store = Store::new(args.state_dir.unwrap_or_else(default_state_dir));
+    let client = reqwest::Client::new();
+
+    let Some(every) = args.every.as_deref().map(parse_interval).transpose()? else {
+        let report = check(&fetcher, &store, &args.url, &spec).await?;
+        if report.changed {
+            if let Some(webhook) = &args.webhook {
+                notify(&client, webhook, &report).await;
+            }
+        }
+        return print_json(&serde_json::to_value(&report)?);
+    };
+
+    tracing::info!("watching {} every {:?}", args.url, every);
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        match check(&fetcher, &store, &args.url, &spec).await {
+            Ok(report) if report.changed || report.first_run => {
+                println!("{}", serde_json::to_string(&report)?);
+                if report.changed {
+                    if let Some(webhook) = &args.webhook {
+                        notify(&client, webhook, &report).await;
+                    }
+                }
+            }
+            Ok(_) => tracing::info!("no changes"),
+            Err(e) => tracing::warn!("check failed: {}", e),
+        }
+    }
+}
+
 fn print_json(value: &serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -256,6 +326,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Crawl(args) => run_crawl(args).await,
+        Command::Watch(args) => run_watch(args).await,
         Command::Html(args) => {
             let fetcher = Fetcher::new(args.fetch.options())?;
             let html = fetcher.get(&args.url).await?;
