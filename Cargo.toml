@@ -1,7 +1,10 @@
 [package]
 name = "dataharvest"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
+description = "Extract structured data from web pages with CSS selectors, from the CLI, AI agents (MCP) or a REST API"
+repository = "https://github.com/ElitonScos/dataharvest"
+readme = "README.md"
 
 [[bin]]
 name = "dataharvest"
