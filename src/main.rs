@@ -5,6 +5,7 @@ use dataharvest::config::Config;
 use dataharvest::crawl::{crawl, CrawlOptions};
 use dataharvest::extract::{extract, ExtractSpec};
 use dataharvest::fetch::{FetchOptions, Fetcher, DEFAULT_USER_AGENT};
+use dataharvest::mcp::McpServer;
 use dataharvest::models::Selector;
 use dataharvest::output::{is_empty, rows, write_csv, write_ndjson, Format};
 use dataharvest::watch::{check, default_state_dir, parse_interval, Store, WatchReport};
@@ -35,6 +36,8 @@ enum Command {
     Crawl(CrawlArgs),
     #[command(about = "Check a page for changes since the last run, once or on an interval")]
     Watch(WatchArgs),
+    #[command(about = "Run as an MCP server over stdio for AI agents")]
+    Mcp(McpArgs),
     #[command(about = "Print a cleaned version of the page HTML, useful to pick selectors")]
     Html(HtmlArgs),
 }
@@ -150,6 +153,14 @@ struct WatchArgs {
         help = "POST the report as JSON to this URL when something changes"
     )]
     webhook: Option<String>,
+    #[arg(long, value_name = "DIR", env = "DATAHARVEST_WATCH_DIR")]
+    state_dir: Option<PathBuf>,
+    #[command(flatten)]
+    fetch: FetchArgs,
+}
+
+#[derive(Args)]
+struct McpArgs {
     #[arg(long, value_name = "DIR", env = "DATAHARVEST_WATCH_DIR")]
     state_dir: Option<PathBuf>,
     #[command(flatten)]
@@ -327,6 +338,11 @@ async fn main() -> Result<()> {
         }
         Command::Crawl(args) => run_crawl(args).await,
         Command::Watch(args) => run_watch(args).await,
+        Command::Mcp(args) => {
+            let fetcher = Fetcher::new(args.fetch.options())?;
+            let store = Store::new(args.state_dir.unwrap_or_else(default_state_dir));
+            McpServer::new(fetcher, store).serve_stdio().await
+        }
         Command::Html(args) => {
             let fetcher = Fetcher::new(args.fetch.options())?;
             let html = fetcher.get(&args.url).await?;
